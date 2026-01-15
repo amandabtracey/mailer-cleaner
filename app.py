@@ -415,7 +415,8 @@ def build_near_duplicate_report(df_work: pd.DataFrame) -> pd.DataFrame:
             # Add each row in the group with the group reasons
             for _, r in g.iterrows():
                 rows.append({
-                    "Review Key (House#|Street Base|State)": key,
+                "_row_id": r.get("_row_id", ""),    
+		"Review Key (House#|Street Base|State)": key,
                     "Reason(s)": " | ".join(reasons),
                     "Address Line 1": r["Address Line 1"],
                     "City": r["City"],
@@ -513,8 +514,24 @@ sort_choice = st.selectbox(
     index=0
 )
 
-run = st.button("Clean + De-dupe")
-if not run:
+# Persist "processed" mode so the app doesn't reset when Streamlit reruns (e.g., checkbox clicks)
+if "processed" not in st.session_state:
+    st.session_state["processed"] = False
+
+col_run, col_reset = st.columns([1, 1])
+
+with col_run:
+    if st.button("Clean + De-dupe"):
+        st.session_state["processed"] = True
+
+with col_reset:
+    if st.button("Reset / Start Over"):
+        st.session_state["processed"] = False
+        st.session_state.pop("remove_row_ids", None)
+        st.session_state.pop("remove_row_ids_pending", None)
+
+# If we haven't processed yet, show preview and stop
+if not st.session_state["processed"]:
     st.dataframe(df.head(25))
     st.stop()
 
@@ -522,6 +539,10 @@ if not run:
 # Transform to standard columns
 # ---------------------------
 out = df.copy()
+out["_row_id"] = out.index.astype(str)
+user_removed = pd.DataFrame()
+
+
 
 # Build First/Last
 if col_first and col_last:
@@ -585,6 +606,27 @@ else:
 # Keep the first row per key; everything else is removed
 kept = out_sorted.drop_duplicates(subset=["_unit_key"], keep="first").copy()
 removed = out_sorted[out_sorted.duplicated(subset=["_unit_key"], keep="first")].copy()
+# Append user-selected removals to audit
+if user_removed is not None and len(user_removed) > 0:
+    user_removed = user_removed.copy()
+    user_removed["_removal_type"] = "User Selected"
+    # Make removed rows comparable
+    removed = removed.copy()
+    removed["_removal_type"] = "De-duped"
+
+    # Align columns before concatenating
+    for c in removed.columns:
+        if c not in user_removed.columns:
+            user_removed[c] = ""
+    for c in user_removed.columns:
+        if c not in removed.columns:
+            removed[c] = ""
+
+    removed = pd.concat([removed, user_removed[removed.columns]], ignore_index=True)
+else:
+    removed = removed.copy()
+    removed["_removal_type"] = "De-duped"
+
 
 # Add audit metadata
 out_sorted["_dup_count"] = out_sorted.groupby("_unit_key")["_unit_key"].transform("count")
@@ -614,7 +656,16 @@ elif sort_choice == "Address (Street, City, ZIP)":
 kept = kept.reset_index(drop=True)
 
 st.success(f"Done. Rows: {len(df):,} → {len(kept):,} (removed {len(df)-len(kept):,} duplicates).")
+# Build flagged list from the full (unfiltered) dataset so it doesn't change while you click checkboxes
 near_dupes = build_near_duplicate_report(out)
+
+# Apply user-selected removals (APPLIED set only) before dedupe + output
+remove_ids = st.session_state.get("remove_row_ids", set())
+user_removed = pd.DataFrame()
+if remove_ids:
+    user_removed = out[out["_row_id"].astype(str).isin(remove_ids)].copy()
+    out = out[~out["_row_id"].astype(str).isin(remove_ids)].copy()
+
 
 
 # ---------------------------
@@ -632,13 +683,71 @@ with tab2:
     else:
         st.dataframe(removed.head(200), use_container_width=True)
         st.caption("Audit shows first 200 removed rows. Includes dup count for the key group.")
+
 with tab3:
     if near_dupes is None or len(near_dupes) == 0:
-        st.info("No near-duplicates or data issues were flagged based on house number + street base + state.")
+        st.info(
+            "No near-duplicates or data issues were flagged based on house number + street base + state."
+        )
     else:
-        st.dataframe(near_dupes.head(400), use_container_width=True)
-        st.caption("Showing first 400 flagged rows. Fix typos/conflicts in your source list, then rerun Clean + De-dupe.")
+        st.markdown("### Flagged entries (select specific rows to remove)")
+        st.caption(
+            "You can check boxes without changing the output. "
+            "Click **Apply removals** to save your selections, then click **Clean + De-dupe** again to rebuild outputs."
+        )
 
+        # Applied removals = what actually affects output
+        if "remove_row_ids" not in st.session_state:
+            st.session_state["remove_row_ids"] = set()
+
+        # Pending removals = checkbox UI state (safe to toggle without changing output)
+        if "remove_row_ids_pending" not in st.session_state:
+            st.session_state["remove_row_ids_pending"] = set(st.session_state["remove_row_ids"])
+
+        edit_df = near_dupes.copy()
+
+        # Use PENDING set to control checkboxes
+        edit_df["Remove?"] = edit_df["_row_id"].astype(str).apply(
+            lambda x: x in st.session_state["remove_row_ids_pending"]
+        )
+
+        # Move Remove? column to the far left
+        cols = ["Remove?"] + [c for c in edit_df.columns if c != "Remove?"]
+        edit_df = edit_df[cols]
+
+        # Disable all columns except Remove?
+        disabled_cols = [c for c in edit_df.columns if c != "Remove?"]
+
+        edited = st.data_editor(
+            edit_df,
+            use_container_width=True,
+            num_rows="fixed",
+            disabled=disabled_cols,
+            column_config={
+                "Remove?": st.column_config.CheckboxColumn("Remove?", default=False),
+            },
+            key="near_duplicate_editor",
+        )
+
+        colA, colB = st.columns([1, 1])
+        with colA:
+            if st.button("Apply removals (save selections)"):
+                selected = set(
+                    edited.loc[edited["Remove?"] == True, "_row_id"]
+                    .astype(str)
+                    .tolist()
+                )
+                st.session_state["remove_row_ids_pending"] = selected
+                st.session_state["remove_row_ids"] = selected
+                st.success(
+                    f"Saved {len(selected)} selected removals. "
+                    "Now click **Clean + De-dupe** again to rebuild outputs."
+                )
+
+        with colB:
+            if st.button("Reset checkboxes to applied removals"):
+                st.session_state["remove_row_ids_pending"] = set(st.session_state["remove_row_ids"])
+                st.info("Checkboxes reset to match the currently applied removals.")
 
 # ---------------------------
 # Exports: Excel + CSV
